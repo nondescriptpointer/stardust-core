@@ -166,10 +166,11 @@ impl MessageReceiver {
 		let mut cmsgs = cmsg_space!([RawFd; 253]);
 
 		let stream = self.read.as_ref();
-		let fds: Vec<OwnedFd> = stream
+		let (fds, mut bytes_received) = stream
 			.async_io(Interest::READABLE, || {
 				match recvmsg::<()>(stream.as_raw_fd(), iov, Some(&mut cmsgs), MsgFlags::empty()) {
 					Ok(recv_msg) => {
+						let bytes_received = recv_msg.bytes;
 						let fds = recv_msg
 							.cmsgs()
 							.flat_map(|cmsg| {
@@ -184,13 +185,19 @@ impl MessageReceiver {
 								_ => unsafe { Some(OwnedFd::from_raw_fd(fd)) }, // Consider non-EBADF errors as valid
 							})
 							.collect();
-						Ok(fds)
+						Ok((fds, bytes_received))
 					}
 					Err(nix::Error::EWOULDBLOCK) => Err(std::io::ErrorKind::WouldBlock.into()),
 					Err(e) => Err(std::io::Error::other(e)),
 				}
 			})
 			.await?;
+
+		// If we didn't receive all the data, read the remainder using read_exact
+		// This can happen if the message is large and arrives in multiple chunks
+		if bytes_received < header.body_length as usize {
+			self.read.read_exact(&mut body[bytes_received..]).await?;
+		}
 
 		self.update_pending_futures();
 		self.handle_message(body, scenegraph, fds)
